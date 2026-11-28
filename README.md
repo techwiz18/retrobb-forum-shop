@@ -12,7 +12,7 @@ plugin migrations + lifecycle). If AdminCP → Plugins exists, you have them.
 ## Install
 
 1. Back up your board (DB dump + `config.php`).
-2. Download `forum-shop-0.2.0.zip` from the
+2. Download `forum-shop-0.2.2.zip` from the
    [releases page](https://github.com/techwiz18/retrobb-forum-shop/releases)
    and extract it so it lands at `plugins/forum-shop/` (one folder — keeping
    the name preserves existing data and settings across updates).
