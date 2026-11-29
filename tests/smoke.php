@@ -133,6 +133,14 @@ namespace {
     require dirname(__DIR__) . '/bootstrap.php';
     $plug = basename(dirname(__DIR__)); // settings prefix follows the dir name
 
+    $manifest = json_decode((string) file_get_contents(dirname(__DIR__) . '/plugin.json'));
+    check('plugin.json is a JSON object', $manifest instanceof \stdClass);
+    check('manifest id matches the plugin folder',
+          ($manifest->id ?? null) === 'forum-shop'
+          && ($manifest->name ?? null) === 'forum-shop');
+    check('manifest version is set',
+          is_string($manifest->version ?? null) && $manifest->version !== '');
+
     check('routes registered', isset(Hooks::$actions['routes'][0]));
     $fr = new FakeRouter();
     Hooks::do_action('routes', $fr);
