@@ -1,6 +1,7 @@
 {
+  "id": "forum-shop",
   "name": "forum-shop",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Forum currency (Credits) + flair shop: earn for posting, buy badges, titles and glows.",
   "author": "techwiz.dad"
 }
