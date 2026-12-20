@@ -345,7 +345,7 @@ class Shop
             return;
         }
         $me = Auth::user();
-        if (!$me) {
+        if (!$me || !Auth::isVerified()) {
             return;
         }
         // INSERT races on the daily unique key collapse to one win (23000);
@@ -551,6 +551,9 @@ class Shop
         if ($uid <= 0) {
             return ['ok' => false, 'error' => 'Log in to buy flair.'];
         }
+        if (!Auth::isVerified()) {
+            return ['ok' => false, 'error' => 'Verify your email address before using the shop.'];
+        }
         try {
             $pdo = Db::pdo();
             $st = $pdo->prepare('SELECT price FROM shop_items WHERE id = ?');
@@ -620,6 +623,9 @@ class Shop
     {
         if ($uid <= 0) {
             return ['ok' => false, 'error' => 'Log in first.'];
+        }
+        if (!Auth::isVerified()) {
+            return ['ok' => false, 'error' => 'Verify your email address before using the shop.'];
         }
         try {
             $pdo = Db::pdo();
@@ -750,6 +756,9 @@ class Shop
         if ($fromUid <= 0) {
             return ['ok' => false, 'error' => 'Log in to send gifts.'];
         }
+        if (!Auth::isVerified()) {
+            return ['ok' => false, 'error' => 'Verify your email address before sending gifts.'];
+        }
         if ($amount < 1 || $amount > 100000) {
             return ['ok' => false, 'error' => 'Gift must be 1–100000.'];
         }
@@ -761,6 +770,10 @@ class Shop
             $toUid = (int) $to['id'];
             if ($toUid === $fromUid) {
                 return ['ok' => false, 'error' => 'You cannot gift yourself.'];
+            }
+            if ((int) ($to['email_verified'] ?? 1) === 0) {
+                $name = (string) ($to['username'] ?? trim($toUsername));
+                return ['ok' => false, 'error' => $name . ' has not verified their email address and cannot receive ' . self::currency() . ' until they do.'];
             }
             try {
                 self::transact(function (PDO $pdo) use ($fromUid, $toUid, $amount) {
@@ -789,14 +802,18 @@ class Shop
     }
 
     /** @return array<int,array> */
-    public static function memberOptions(int $limit = 200): array
+    public static function memberOptions(int $limit = 200, bool $verifiedOnly = false): array
     {
         try {
-            $st = Db::pdo()->prepare('SELECT username FROM users ORDER BY username ASC LIMIT ?');
+            $where = $verifiedOnly ? ' WHERE COALESCE(email_verified, 1) <> 0' : '';
+            $st = Db::pdo()->prepare('SELECT username FROM users' . $where . ' ORDER BY username ASC LIMIT ?');
             $st->bindValue(1, max(1, min(500, $limit)), PDO::PARAM_INT);
             $st->execute();
             return $st->fetchAll();
         } catch (\Throwable) {
+            if ($verifiedOnly) {
+                return self::memberOptions($limit, false);
+            }
             return [];
         }
     }
@@ -855,6 +872,7 @@ class Shop
             '.shop-table th,.shop-table td{border:1px solid var(--border);padding:5px 8px;text-align:left}' .
             '.shop-table th{background:var(--bar-bg)}' .
             '.shop-table td.num,.shop-table th.num{text-align:right}' .
+            '.shop-notice{border:1px solid var(--border);background:var(--row);padding:6px 10px;margin:8px 0;font-size:12px}' .
             '</style>';
     }
 
@@ -883,6 +901,7 @@ class Shop
             'balance' => $uid > 0 ? self::balance($uid) : 0,
             'rates' => self::rates(),
             'currency' => self::currency(),
+            'verified' => $me !== null && Auth::isVerified(),
         ], 'Shop');
     }
 
@@ -896,6 +915,10 @@ class Shop
             http_response_code(419);
             echo 'CSRF mismatch';
             return;
+        }
+        if (!Auth::isVerified()) {
+            self::flash('Verify your email address before using the shop.', false);
+            redirect('/verify-email');
         }
         $r = self::buy((int) $me['id'], (int) ($_POST['item_id'] ?? 0));
         self::flash($r['ok'] ? 'Purchase complete — equip it below.' : (string) ($r['error'] ?? 'Failed.'), $r['ok']);
@@ -913,6 +936,10 @@ class Shop
             echo 'CSRF mismatch';
             return;
         }
+        if (!Auth::isVerified()) {
+            self::flash('Verify your email address before using the shop.', false);
+            redirect('/verify-email');
+        }
         $r = self::equip((int) $me['id'], (int) ($_POST['item_id'] ?? 0));
         self::flash((string) ($r['message'] ?? $r['error'] ?? 'Done.'), $r['ok']);
         redirect(url('/shop'));
@@ -925,13 +952,15 @@ class Shop
             redirect('/login?next=' . urlencode('/wallet'));
         }
         $uid = (int) $me['id'];
+        $verified = Auth::isVerified();
         self::page('wallet', [
             'balance' => self::balance($uid),
             'ledger' => self::ledgerFor($uid),
             'rates' => self::rates(),
             'currency' => self::currency(),
             'to' => substr(trim((string) ($_GET['to'] ?? '')), 0, 50),
-            'members' => self::memberOptions(),
+            'members' => self::memberOptions(200, true),
+            'verified' => $verified,
         ], 'Wallet');
     }
 
@@ -945,6 +974,10 @@ class Shop
             http_response_code(419);
             echo 'CSRF mismatch';
             return;
+        }
+        if (!Auth::isVerified()) {
+            self::flash('Verify your email address before sending gifts.', false);
+            redirect('/verify-email');
         }
         $r = self::gift((int) $me['id'], (string) ($_POST['username'] ?? ''), (int) ($_POST['amount'] ?? 0));
         self::flash($r['ok'] ? 'Gift sent.' : (string) ($r['error'] ?? 'Failed.'), $r['ok']);

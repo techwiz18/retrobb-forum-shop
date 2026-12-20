@@ -59,8 +59,8 @@ Needs Docker only (no PHP/MySQL locally):
 docker run --rm -v $PWD:/p -w /p composer:2 php tests/smoke.php
 ```
 
-79 checks against SQLite with stubbed core: earn idempotency, correct-author
+127 checks against SQLite with stubbed core: earn idempotency, correct-author
 payout, daily-once, configurable + per-forum rates, atomic buy, free-item
 buy, no double-buy/double-charge, equip per-kind, gift flows + refusals,
-route registration, admin gates, CSRF refusal, delete cascade, uninstall
-drop, migration self-heal.
+email-verification gate, route registration, admin gates, CSRF refusal,
+delete cascade, uninstall drop, migration self-heal.

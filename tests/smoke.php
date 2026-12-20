@@ -38,6 +38,7 @@ namespace RetroBB\Core {
         public static function check(): bool { return self::$user !== null; }
         public static function isAdmin(): bool { return (self::$user['user_group'] ?? '') === 'admin'; }
         public static function isMod(): bool { return in_array(self::$user['user_group'] ?? '', ['admin', 'mod'], true); }
+        public static function isVerified(): bool { return self::$user !== null && (int) (self::$user['email_verified'] ?? 1) === 1; }
     }
     class Csrf
     {
@@ -114,7 +115,8 @@ namespace {
         if (!$cond) { $fail++; }
     }
 
-    // --- fixture DB: core tables + plugin migration (translated) ---
+    // --- fixture setup: DB + session for flash checks ---
+    if (session_status() !== PHP_SESSION_ACTIVE) { session_start(); }
     $pdo = new \PDO('sqlite::memory:', null, null, [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION, \PDO::ATTR_DEFAULT_FETCH_MODE => \PDO::FETCH_ASSOC]);
     Db::$pdo = $pdo;
     $pdo->exec("CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, username VARCHAR(50), user_group VARCHAR(20) DEFAULT 'member')");
@@ -430,6 +432,256 @@ namespace {
     Hooks::do_action('post_created', 1, $txPid, 2);
     $pdo->commit();
     check('award joins foreign transaction', Shop::balance(2) === 50);
+
+    // --- verification gate: pre-verification schema (no email_verified column) ---
+    $_SERVER['REQUEST_METHOD'] = 'GET';
+    $pdo->exec("INSERT INTO users (username, user_group) VALUES ('erin','member')");
+    $erin = (int) $pdo->lastInsertId();
+    $daily = Shop::rates()['daily'];
+    $currency = Shop::currency();
+    Auth::$user = ['id' => 1, 'username' => 'alice', 'user_group' => 'member'];
+    check('pre-column recipient treated verified', Shop::gift(1, 'erin', 3)['ok'] && Shop::balance($erin) === 3);
+    check('sender with missing verification value treated verified', Shop::gift(1, 'erin', 2)['ok'] && Shop::balance($erin) === 5);
+    $opts = array_column(Shop::memberOptions(200, true), 'username');
+    check('pre-column autocomplete fallback lists everyone', in_array('erin', $opts, true) && in_array('alice', $opts, true));
+    Auth::$user = ['id' => $erin, 'username' => 'erin', 'user_group' => 'member'];
+    Shop::maybeDaily();
+    check('missing verification value earns daily', Shop::balance($erin) === 5 + $daily);
+    Shop::maybeDaily();
+    check('missing verification value daily once', Shop::balance($erin) === 5 + $daily);
+
+    // --- verification gate: email_verified column present (default verified) ---
+    $pdo->exec('ALTER TABLE users ADD COLUMN email_verified INT NOT NULL DEFAULT 1');
+    $pdo->exec("INSERT INTO users (username, user_group, email_verified) VALUES ('vera','member',1),('una','member',0),('uadmin','admin',0),('nina','member',0)");
+    $vera = (int) $pdo->query("SELECT id FROM users WHERE username='vera'")->fetchColumn();
+    $una = (int) $pdo->query("SELECT id FROM users WHERE username='una'")->fetchColumn();
+    $uadmin = (int) $pdo->query("SELECT id FROM users WHERE username='uadmin'")->fetchColumn();
+    $nina = (int) $pdo->query("SELECT id FROM users WHERE username='nina'")->fetchColumn();
+    $veraUser = ['id' => $vera, 'username' => 'vera', 'user_group' => 'member', 'email_verified' => 1];
+    $unaUser = ['id' => $una, 'username' => 'una', 'user_group' => 'member', 'email_verified' => 0];
+    $uadminUser = ['id' => $uadmin, 'username' => 'uadmin', 'user_group' => 'admin', 'email_verified' => 0];
+    $aliceVerified = ['id' => 1, 'username' => 'alice', 'user_group' => 'member', 'email_verified' => 1];
+
+    // admin grant/deduct on an unverified target still succeeds
+    check('admin grant on unverified target succeeds', Shop::grant('una', 100)['ok'] && Shop::balance($una) === 100);
+    check('admin deduct on unverified target succeeds', Shop::grant('una', -10)['ok'] && Shop::balance($una) === 90);
+
+    // daily: unverified skipped with no ledger row; verified once; newly verified claims today
+    Auth::$user = $unaUser;
+    $unaLedger = (int) $pdo->query("SELECT COUNT(*) FROM shop_ledger WHERE user_id = $una")->fetchColumn();
+    Shop::maybeDaily();
+    check('unverified daily skipped, no ledger row', Shop::balance($una) === 90 && (int) $pdo->query("SELECT COUNT(*) FROM shop_ledger WHERE user_id = $una")->fetchColumn() === $unaLedger && (int) $pdo->query("SELECT COUNT(*) FROM shop_ledger WHERE user_id = $una AND reason='daily'")->fetchColumn() === 0);
+    Auth::$user = $veraUser;
+    Shop::maybeDaily();
+    Shop::maybeDaily();
+    check('verified daily exactly once per day', Shop::balance($vera) === $daily && (int) $pdo->query("SELECT COUNT(*) FROM shop_ledger WHERE user_id = $vera AND reason='daily'")->fetchColumn() === 1);
+    Auth::$user = ['id' => $nina, 'username' => 'nina', 'user_group' => 'member', 'email_verified' => 0];
+    Shop::maybeDaily();
+    check('unverified nina earns no daily', Shop::balance($nina) === 0 && (int) $pdo->query("SELECT COUNT(*) FROM shop_ledger WHERE user_id = $nina")->fetchColumn() === 0);
+    $pdo->exec("UPDATE users SET email_verified = 1 WHERE id = $nina");
+    Auth::$user = ['id' => $nina, 'username' => 'nina', 'user_group' => 'member', 'email_verified' => 1];
+    Shop::maybeDaily();
+    Shop::maybeDaily();
+    check('newly verified claims today daily, no back pay', Shop::balance($nina) === $daily && (int) $pdo->query("SELECT COUNT(*) FROM shop_ledger WHERE user_id = $nina AND reason='daily'")->fetchColumn() === 1);
+
+    // gift domain refusals
+    Auth::$user = $unaUser;
+    $veraBal = Shop::balance($vera);
+    $unaLedger = (int) $pdo->query("SELECT COUNT(*) FROM shop_ledger WHERE user_id = $una")->fetchColumn();
+    $veraStat = (int) $pdo->query("SELECT COUNT(*) FROM shop_ledger WHERE user_id = $vera")->fetchColumn();
+    $r = Shop::gift($una, 'vera', 10);
+    check('unverified sender gift refused, no change', !$r['ok'] && stripos((string) ($r['error'] ?? ''), 'verify') !== false && Shop::balance($una) === 90 && Shop::balance($vera) === $veraBal && (int) $pdo->query("SELECT COUNT(*) FROM shop_ledger WHERE user_id = $una")->fetchColumn() === $unaLedger && (int) $pdo->query("SELECT COUNT(*) FROM shop_ledger WHERE user_id = $vera")->fetchColumn() === $veraStat);
+    Auth::$user = $aliceVerified;
+    $aliceBal = Shop::balance(1);
+    $unaLedger = (int) $pdo->query("SELECT COUNT(*) FROM shop_ledger WHERE user_id = $una")->fetchColumn();
+    $r = Shop::gift(1, 'una', 10);
+    check('unverified recipient gift refused with specific message', !$r['ok'] && str_contains((string) ($r['error'] ?? ''), 'una') && str_contains((string) ($r['error'] ?? ''), $currency) && str_contains((string) ($r['error'] ?? ''), 'has not verified') && Shop::balance(1) === $aliceBal && Shop::balance($una) === 90 && (int) $pdo->query("SELECT COUNT(*) FROM shop_ledger WHERE user_id = $una")->fetchColumn() === $unaLedger);
+    $r = Shop::gift(1, 'vera', 10);
+    check('verified sender to verified recipient still succeeds', $r['ok'] && Shop::balance(1) === $aliceBal - 10 && Shop::balance($vera) === $veraBal + 10);
+
+    // gift route: forged unverified POST, CSRF still enforced, verified control
+    Auth::$user = $unaUser;
+    $_SERVER['REQUEST_METHOD'] = 'POST';
+    $_POST = ['csrf' => 't', 'username' => 'vera', 'amount' => 5];
+    $_SESSION['flash_error'] = 'old';
+    $veraBal = Shop::balance($vera);
+    try {
+        Shop::giftSubmit();
+        check('unverified gift submit redirects', false);
+    } catch (TestRedirect $e) {
+        check('unverified gift submit flashes verify + redirects to verify-email', $e->to === '/verify-email' && ($_SESSION['flash_error'] ?? '') !== 'old' && stripos((string) ($_SESSION['flash_error'] ?? ''), 'verify') !== false && Shop::balance($una) === 90 && Shop::balance($vera) === $veraBal);
+    }
+    Csrf::$ok = false;
+    $_POST = ['csrf' => 'bad', 'username' => 'vera', 'amount' => 5];
+    ob_start();
+    Shop::giftSubmit();
+    $out = (string) ob_get_clean();
+    Csrf::$ok = true;
+    check('unverified gift CSRF still enforced', str_contains($out, 'CSRF mismatch') && Shop::balance($una) === 90 && Shop::balance($vera) === $veraBal);
+    Auth::$user = $aliceVerified;
+    $_POST = ['csrf' => 't', 'username' => 'vera', 'amount' => 2];
+    try {
+        Shop::giftSubmit();
+        check('verified gift submit redirects', false);
+    } catch (TestRedirect $e) {
+        check('verified gift submit still works', $e->to === '/wallet' && Shop::balance($vera) === $veraBal + 2);
+    }
+    $veraBal = Shop::balance($vera);
+
+    // autocomplete + wallet read-only
+    $opts = array_column(Shop::memberOptions(200, true), 'username');
+    check('wallet autocomplete excludes unverified accounts', !in_array('una', $opts, true) && !in_array('uadmin', $opts, true) && in_array('vera', $opts, true));
+    $allOpts = array_column(Shop::memberOptions(), 'username');
+    check('admin member list still includes everyone', in_array('una', $allOpts, true) && in_array('uadmin', $allOpts, true));
+    $_SERVER['REQUEST_METHOD'] = 'GET';
+    Auth::$user = $unaUser;
+    ob_start();
+    Shop::walletPage();
+    $html = (string) ob_get_clean();
+    check('unverified wallet read-only + verify notice', str_contains($html, 'Wallet — 90') && str_contains($html, 'Recent transactions') && str_contains($html, 'deduct') && str_contains($html, '/verify-email') && !str_contains($html, '/wallet/gift') && !str_contains($html, 'Send a gift'));
+    Auth::$user = $veraUser;
+    ob_start();
+    Shop::walletPage();
+    $html = (string) ob_get_clean();
+    check('verified wallet keeps gift form + filtered datalist', str_contains($html, 'Send a gift') && str_contains($html, '/wallet/gift') && str_contains($html, 'value="vera"') && !str_contains($html, 'value="una"') && !str_contains($html, 'value="uadmin"'));
+
+    // shop page read-only + buy/equip domain
+    Shop::addItem('Gate Badge', 'badge', 7, '');
+    $gateId = (int) $pdo->query("SELECT id FROM shop_items WHERE name='Gate Badge'")->fetchColumn();
+    Auth::$user = $unaUser;
+    ob_start();
+    Shop::shopPage();
+    $html = (string) ob_get_clean();
+    check('unverified shop shows items + notice, no controls', str_contains($html, 'Gold Star') && str_contains($html, 'Gate Badge') && str_contains($html, '/verify-email') && !str_contains($html, '/shop/buy') && !str_contains($html, '/shop/equip'));
+    $unaLedger = (int) $pdo->query("SELECT COUNT(*) FROM shop_ledger WHERE user_id = $una")->fetchColumn();
+    $r = Shop::buy($una, $gateId);
+    check('unverified buy refused, no change', !$r['ok'] && stripos((string) ($r['error'] ?? ''), 'verify') !== false && Shop::balance($una) === 90 && !isset(Shop::ownedMap($una)[$gateId]) && (int) $pdo->query("SELECT COUNT(*) FROM shop_ledger WHERE user_id = $una")->fetchColumn() === $unaLedger);
+    $pdo->prepare('INSERT INTO shop_inventory (user_id, item_id, equipped) VALUES (?,?,0)')->execute([$una, $gateId]);
+    $r = Shop::equip($una, $gateId);
+    check('unverified equip refused, state unchanged', !$r['ok'] && stripos((string) ($r['error'] ?? ''), 'verify') !== false && (Shop::ownedMap($una)[$gateId] ?? -1) === 0);
+    $pdo->prepare('UPDATE shop_inventory SET equipped = 1 WHERE user_id = ? AND item_id = ?')->execute([$una, $gateId]);
+    $r = Shop::equip($una, $gateId);
+    check('unverified unequip refused, state unchanged', !$r['ok'] && stripos((string) ($r['error'] ?? ''), 'verify') !== false && (Shop::ownedMap($una)[$gateId] ?? -1) === 1);
+    Auth::$user = $veraUser;
+    $veraBal = Shop::balance($vera);
+    $r = Shop::buy($vera, $gateId);
+    check('verified buy still succeeds', $r['ok'] && Shop::balance($vera) === $veraBal - 7 && (Shop::ownedMap($vera)[$gateId] ?? -1) === 0);
+    $r = Shop::equip($vera, $gateId);
+    check('verified equip still succeeds', $r['ok'] && ($r['message'] ?? '') === 'Equipped.' && (Shop::ownedMap($vera)[$gateId] ?? 0) === 1);
+    $r = Shop::equip($vera, $gateId);
+    check('verified unequip still succeeds', $r['ok'] && ($r['message'] ?? '') === 'Unequipped.' && (Shop::ownedMap($vera)[$gateId] ?? -1) === 0);
+    ob_start();
+    Shop::shopPage();
+    $html = (string) ob_get_clean();
+    check('verified shop keeps buy and equip controls', str_contains($html, '/shop/buy') && str_contains($html, '/shop/equip'));
+
+    // buy/equip route handlers: forged unverified POSTs + verified controls
+    Shop::addItem('Route Badge', 'badge', 3, '');
+    $routeId = (int) $pdo->query("SELECT id FROM shop_items WHERE name='Route Badge'")->fetchColumn();
+    Auth::$user = $unaUser;
+    $_SERVER['REQUEST_METHOD'] = 'POST';
+    $unaBal = Shop::balance($una);
+    $unaInv = Shop::ownedMap($una);
+    $_POST = ['csrf' => 't', 'item_id' => $routeId];
+    $_SESSION['flash_error'] = 'old';
+    try {
+        Shop::buySubmit();
+        check('unverified buy submit redirects', false);
+    } catch (TestRedirect $e) {
+        check('unverified buy submit flashes verify + redirects', $e->to === '/verify-email' && ($_SESSION['flash_error'] ?? '') !== 'old' && stripos((string) ($_SESSION['flash_error'] ?? ''), 'verify') !== false && Shop::balance($una) === $unaBal && Shop::ownedMap($una) === $unaInv);
+    }
+    Csrf::$ok = false;
+    $_POST = ['csrf' => 'bad', 'item_id' => $routeId];
+    ob_start();
+    Shop::buySubmit();
+    $out = (string) ob_get_clean();
+    Csrf::$ok = true;
+    check('unverified buy CSRF still enforced', str_contains($out, 'CSRF mismatch') && Shop::balance($una) === $unaBal && Shop::ownedMap($una) === $unaInv);
+    $pdo->prepare('INSERT INTO shop_inventory (user_id, item_id, equipped) VALUES (?,?,0)')->execute([$una, $routeId]);
+    $unaInv = Shop::ownedMap($una);
+    $_POST = ['csrf' => 't', 'item_id' => $routeId];
+    $_SESSION['flash_error'] = 'old';
+    try {
+        Shop::equipSubmit();
+        check('unverified equip submit redirects', false);
+    } catch (TestRedirect $e) {
+        check('unverified equip submit flashes verify + redirects', $e->to === '/verify-email' && ($_SESSION['flash_error'] ?? '') !== 'old' && stripos((string) ($_SESSION['flash_error'] ?? ''), 'verify') !== false && Shop::ownedMap($una) === $unaInv);
+    }
+    Auth::$user = $veraUser;
+    $veraBal = Shop::balance($vera);
+    $_POST = ['csrf' => 't', 'item_id' => $routeId];
+    try {
+        Shop::buySubmit();
+        check('verified buy submit redirects', false);
+    } catch (TestRedirect $e) {
+        check('verified buy submit still works', $e->to === '/shop' && Shop::balance($vera) === $veraBal - 3 && isset(Shop::ownedMap($vera)[$routeId]));
+    }
+    $_POST = ['csrf' => 't', 'item_id' => $routeId];
+    try {
+        Shop::equipSubmit();
+        check('verified equip submit redirects', false);
+    } catch (TestRedirect $e) {
+        check('verified equip submit still works', $e->to === '/shop' && (Shop::ownedMap($vera)[$routeId] ?? 0) === 1);
+    }
+
+    // gift links: hidden for unverified viewer, visible toward unverified recipient
+    Auth::$user = $unaUser;
+    ob_start();
+    $post = ['user_id' => $vera, 'username' => 'vera'];
+    require dirname(__DIR__) . '/views/title.php';
+    $html = (string) ob_get_clean();
+    check('unverified viewer sees no postbit gift link', !str_contains($html, '/wallet?to='));
+    ob_start();
+    Hooks::render_template_hook('profile_after', ['profile' => ['id' => $vera, 'username' => 'vera']]);
+    $html = (string) ob_get_clean();
+    check('unverified viewer sees no profile gift link', !str_contains($html, '/wallet?to='));
+    Auth::$user = $aliceVerified;
+    ob_start();
+    $post = ['user_id' => $una, 'username' => 'una'];
+    require dirname(__DIR__) . '/views/title.php';
+    $html = (string) ob_get_clean();
+    check('verified viewer sees postbit gift link to unverified recipient', str_contains($html, '/wallet?to=una'));
+    ob_start();
+    Hooks::render_template_hook('profile_after', ['profile' => ['id' => $una, 'username' => 'una']]);
+    $html = (string) ob_get_clean();
+    check('verified viewer sees profile gift link to unverified recipient', str_contains($html, '/wallet?to=una'));
+
+    // flair already equipped keeps rendering after account becomes unverified
+    $pdo->exec("UPDATE users SET email_verified = 0 WHERE id = $vera");
+    $veraBal = Shop::balance($vera);
+    check('unverified account keeps equipped flair', in_array('Route Badge', Shop::flairFor($vera)['badges'], true));
+    $html = Shop::usernameFlair('<a href="/members/vera">vera</a>', ['user_id' => $vera]);
+    check('unverified account badge renders on posts', str_contains($html, 'shop-badge'));
+    Auth::$user = $aliceVerified;
+    ob_start();
+    Hooks::render_template_hook('profile_after', ['profile' => ['id' => $vera, 'username' => 'vera']]);
+    $html = (string) ob_get_clean();
+    check('unverified account profile renders flair + balance', str_contains($html, 'shop-badge') && str_contains($html, (string) $veraBal) && Shop::balance($vera) === $veraBal);
+    $pdo->exec("UPDATE users SET email_verified = 1 WHERE id = $vera");
+
+    // unverified admin keeps shop administration access and can manage unverified targets
+    Auth::$user = $uadminUser;
+    ob_start();
+    Shop::adminPage();
+    $html = (string) ob_get_clean();
+    check('unverified admin opens shop admin', str_contains($html, 'Manage') && !str_contains($html, 'Forbidden'));
+    check('admin picker lists unverified members', str_contains($html, 'value="una"') && str_contains($html, 'value="uadmin"'));
+    $_POST = ['csrf' => 't', 'shop_action' => 'grant', 'username' => 'una', 'direction' => 'give', 'amount' => 5];
+    $unaBal = Shop::balance($una);
+    try {
+        Shop::adminSubmit();
+        check('unverified admin grant redirects', false);
+    } catch (TestRedirect $e) {
+        check('unverified admin grants unverified target', $e->to === '/shop/admin' && Shop::balance($una) === $unaBal + 5);
+    }
+    $_POST = ['csrf' => 't', 'shop_action' => 'grant', 'username' => 'una', 'direction' => 'deduct', 'amount' => 2];
+    $unaBal = Shop::balance($una);
+    try {
+        Shop::adminSubmit();
+        check('unverified admin deduct redirects', false);
+    } catch (TestRedirect $e) {
+        check('unverified admin deducts unverified target', $e->to === '/shop/admin' && Shop::balance($una) === $unaBal - 2);
+    }
 
     // --- uninstall: must come last (drops tables) ---
     $countTables = fn() => (int) $pdo->query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('shop_wallet','shop_items','shop_inventory','shop_ledger')")->fetchColumn();
