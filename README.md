@@ -30,6 +30,9 @@ plugin migrations + lifecycle). If AdminCP → Plugins exists, you have them.
   index, PMs, and alerts included, all server-side.
 - **Wallet** at `/wallet`: balance + transaction history + sending gifts to
   other members (username autocomplete, no self-gifts).
+- **Verification gate**: unverified accounts earn no daily credit, cannot
+  gift/receive, buy or equip flair; balances and equipped flair are kept,
+  and shop/wallet stay read-only with a verify notice.
 - **Admin**: item CRUD, give/deduct Credits with a balance floor, earn-rate
   and per-forum-rate forms, recent-transaction ledger, plus a dashboard card
   and an AdminCP nav entry.

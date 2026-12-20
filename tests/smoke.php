@@ -451,12 +451,13 @@ namespace {
     check('missing verification value daily once', Shop::balance($erin) === 5 + $daily);
 
     // --- verification gate: email_verified column present (default verified) ---
-    $pdo->exec('ALTER TABLE users ADD COLUMN email_verified INT NOT NULL DEFAULT 1');
-    $pdo->exec("INSERT INTO users (username, user_group, email_verified) VALUES ('vera','member',1),('una','member',0),('uadmin','admin',0),('nina','member',0)");
+    $pdo->exec('ALTER TABLE users ADD COLUMN email_verified INT DEFAULT 1');
+    $pdo->exec("INSERT INTO users (username, user_group, email_verified) VALUES ('vera','member',1),('una','member',0),('uadmin','admin',0),('nina','member',0),('nora','member',NULL)");
     $vera = (int) $pdo->query("SELECT id FROM users WHERE username='vera'")->fetchColumn();
     $una = (int) $pdo->query("SELECT id FROM users WHERE username='una'")->fetchColumn();
     $uadmin = (int) $pdo->query("SELECT id FROM users WHERE username='uadmin'")->fetchColumn();
     $nina = (int) $pdo->query("SELECT id FROM users WHERE username='nina'")->fetchColumn();
+    $nora = (int) $pdo->query("SELECT id FROM users WHERE username='nora'")->fetchColumn();
     $veraUser = ['id' => $vera, 'username' => 'vera', 'user_group' => 'member', 'email_verified' => 1];
     $unaUser = ['id' => $una, 'username' => 'una', 'user_group' => 'member', 'email_verified' => 0];
     $uadminUser = ['id' => $uadmin, 'username' => 'uadmin', 'user_group' => 'admin', 'email_verified' => 0];
@@ -498,6 +499,8 @@ namespace {
     check('unverified recipient gift refused with specific message', !$r['ok'] && str_contains((string) ($r['error'] ?? ''), 'una') && str_contains((string) ($r['error'] ?? ''), $currency) && str_contains((string) ($r['error'] ?? ''), 'has not verified') && Shop::balance(1) === $aliceBal && Shop::balance($una) === 90 && (int) $pdo->query("SELECT COUNT(*) FROM shop_ledger WHERE user_id = $una")->fetchColumn() === $unaLedger);
     $r = Shop::gift(1, 'vera', 10);
     check('verified sender to verified recipient still succeeds', $r['ok'] && Shop::balance(1) === $aliceBal - 10 && Shop::balance($vera) === $veraBal + 10);
+    $r = Shop::gift(1, 'nora', 1);
+    check('recipient with null verification value treated verified', $r['ok'] && Shop::balance($nora) === 1);
 
     // gift route: forged unverified POST, CSRF still enforced, verified control
     Auth::$user = $unaUser;
@@ -607,6 +610,13 @@ namespace {
     } catch (TestRedirect $e) {
         check('unverified equip submit flashes verify + redirects', $e->to === '/verify-email' && ($_SESSION['flash_error'] ?? '') !== 'old' && stripos((string) ($_SESSION['flash_error'] ?? ''), 'verify') !== false && Shop::ownedMap($una) === $unaInv);
     }
+    Csrf::$ok = false;
+    $_POST = ['csrf' => 'bad', 'item_id' => $routeId];
+    ob_start();
+    Shop::equipSubmit();
+    $out = (string) ob_get_clean();
+    Csrf::$ok = true;
+    check('unverified equip CSRF still enforced', str_contains($out, 'CSRF mismatch') && Shop::ownedMap($una) === $unaInv);
     Auth::$user = $veraUser;
     $veraBal = Shop::balance($vera);
     $_POST = ['csrf' => 't', 'item_id' => $routeId];
