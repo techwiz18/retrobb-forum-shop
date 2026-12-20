@@ -12,7 +12,7 @@ plugin migrations + lifecycle). If AdminCP → Plugins exists, you have them.
 ## Install
 
 1. Back up your board (DB dump + `config.php`).
-2. Download `forum-shop-0.2.2.zip` from the
+2. Download `forum-shop-0.3.0.zip` from the
    [releases page](https://github.com/techwiz18/retrobb-forum-shop/releases)
    and extract it so it lands at `plugins/forum-shop/` (one folder — keeping
    the name preserves existing data and settings across updates).
@@ -30,6 +30,9 @@ plugin migrations + lifecycle). If AdminCP → Plugins exists, you have them.
   index, PMs, and alerts included, all server-side.
 - **Wallet** at `/wallet`: balance + transaction history + sending gifts to
   other members (username autocomplete, no self-gifts).
+- **Verification gate**: unverified accounts earn no daily credit, cannot
+  gift/receive, buy or equip flair; balances and equipped flair are kept,
+  and shop/wallet stay read-only with a verify notice.
 - **Admin**: item CRUD, give/deduct Credits with a balance floor, earn-rate
   and per-forum-rate forms, recent-transaction ledger, plus a dashboard card
   and an AdminCP nav entry.
@@ -59,8 +62,8 @@ Needs Docker only (no PHP/MySQL locally):
 docker run --rm -v $PWD:/p -w /p composer:2 php tests/smoke.php
 ```
 
-79 checks against SQLite with stubbed core: earn idempotency, correct-author
+129 checks against SQLite with stubbed core: earn idempotency, correct-author
 payout, daily-once, configurable + per-forum rates, atomic buy, free-item
 buy, no double-buy/double-charge, equip per-kind, gift flows + refusals,
-route registration, admin gates, CSRF refusal, delete cascade, uninstall
-drop, migration self-heal.
+email-verification gate, route registration, admin gates, CSRF refusal,
+delete cascade, uninstall drop, migration self-heal.
